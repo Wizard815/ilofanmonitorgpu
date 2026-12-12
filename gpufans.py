@@ -10,8 +10,12 @@ Fail-safe, twice over:
 - while the ESP32 can't be reached the loop drops the tiers and drives iLO
   from the curve again, as if assist were off
 
-All GPU fans get the same speed (the hottest card's). The ESP32 drives up to
-three fans on one PWM line.
+Each fan can follow its own card: gpu_fans_cards maps cards (PCI address) to
+the ESP32's fan channels, e.g. "0000:88:00.0=1, 0000:b1:00.0=2". A mapped
+fan runs that card's curve; unmapped channels (and every channel when the map
+is empty) run the hottest card's speed. The ESP32 has a PWM and a tach pin per
+fan; firmware 1.3.0+ takes one speed per fan (pcts=), older firmware gets
+the highest of them for all fans (pct=), which is never too little.
 
 GPU_FANS_TOKEN (falls back to JBOD_TOKEN) goes in the X-Token header.
 """
@@ -31,8 +35,28 @@ TOKEN = os.environ.get("GPU_FANS_TOKEN") or os.environ.get("JBOD_TOKEN", "")
 FAILS_TO_DROP = 3            # sends in a row that fail before the tiers are dropped
 
 
-def send(host: str, pct: int, ttl: int, failsafe: int, temp=None, timeout: float = 2.0) -> dict:
-    q = {"pct": int(pct), "ttl": int(ttl), "fs": int(failsafe)}
+FAN_COUNT = 3                # channels on the ESP32 (jbod_fans firmware)
+
+
+def card_map(s: dict) -> dict:
+    """gpu_fans_cards "0000:88:00.0=1, 0000:b1:00.0=2" -> {pci: channel index 0..2}.
+    Bad entries are skipped."""
+    out = {}
+    for part in (s.get("gpu_fans_cards") or "").replace(";", ",").split(","):
+        pci, _, ch = part.strip().partition("=")
+        pci, ch = pci.strip().lower(), ch.strip()
+        if pci and ch.isdigit() and 1 <= int(ch) <= FAN_COUNT:
+            out[pci] = int(ch) - 1
+    return out
+
+
+def send(host: str, pct, ttl: int, failsafe: int, temp=None, timeout: float = 2.0) -> dict:
+    """pct: one speed for all fans, or a list (one per fan): then pct= is the
+    highest (older firmware) and pcts= carries each fan's own."""
+    pcts = list(pct) if isinstance(pct, (list, tuple)) else None
+    q = {"pct": int(max(pcts) if pcts else pct), "ttl": int(ttl), "fs": int(failsafe)}
+    if pcts:
+        q["pcts"] = ",".join(str(int(p)) for p in pcts)
     if temp is not None:
         q["t"] = f"{temp:.1f}"
     req = urllib.request.Request(f"http://{host}/set?{urllib.parse.urlencode(q)}", data=b"", method="POST",
@@ -44,12 +68,13 @@ def send(host: str, pct: int, ttl: int, failsafe: int, temp=None, timeout: float
 class GpuFans:
     """request(pct) from the loop; run() sends on its own thread, at once on a
     change and every ttl/3 as a keep-alive. Results (on a change) come back
-    through `results`: {"pct", "ok", "detect_ts", "t0", "t1"}."""
+    through `results`: {"pct", "pcts", "ok", "detect_ts", "t0", "t1"}. pct is
+    the curve's floor for the hottest card, pcts what each fan was asked for."""
 
     def __init__(self, sender=send):
         self.sender = sender
         self.results = queue.Queue()
-        self._want = None          # (pct, detect_ts, temp)
+        self._want = None          # (pct, pcts, detect_ts, temp)
         self._cv = threading.Condition()
         self.fails = 0
         self.esp = None
@@ -63,14 +88,17 @@ class GpuFans:
     def link_ok(self) -> bool:
         return self.fails < FAILS_TO_DROP
 
-    def request(self, pct: int, detect_ts=None, temp=None) -> None:
+    def request(self, pct: int, detect_ts=None, temp=None, pcts=None) -> None:
+        """pct: the hottest card's floor; pcts: one per fan channel (None = pct on all)."""
+        pcts = [int(p) for p in pcts] if pcts else [int(pct)] * FAN_COUNT
         with self._cv:
-            self._want = (int(pct), detect_ts, temp)
+            self._want = (int(pct), pcts, detect_ts, temp)
             self._cv.notify()
 
     def snapshot(self) -> dict:
         return {"esp": self.esp, "ok": self.link_ok() and self.error is None, "error": self.error,
-                "ts": self.ts, "sent_pct": self.sent}
+                "ts": self.ts, "sent_pct": self.sent[0] if self.sent else None,
+                "sent_pcts": self.sent[1] if self.sent else None}
 
     def run(self) -> None:
         last = None                # (pct, temp) last asked for
@@ -87,10 +115,10 @@ class GpuFans:
                 last = want
             if last is None:
                 continue
-            pct, detect_ts, temp = last
+            pct, pcts, detect_ts, temp = last
             t0 = time.time()
             try:
-                self.esp = self.sender(s["gpu_fans_host"].strip(), max(pct, s["gpu_fans_min_pct"]),
+                self.esp = self.sender(s["gpu_fans_host"].strip(), [max(p, s["gpu_fans_min_pct"]) for p in pcts],
                                        int(s["gpu_fans_ttl_sec"]), s["gpu_fans_failsafe_pct"], temp)
                 ok, self.fails, self.error = True, 0, None
             except (OSError, urllib.error.URLError, ValueError) as e:
@@ -98,18 +126,20 @@ class GpuFans:
                 self.fails += 1
             t1 = time.time()
             self.ts = t1
+            r = {"pct": pct, "pcts": pcts, "ok": ok, "detect_ts": detect_ts, "t0": t0, "t1": t1}
             if ok:
-                changed = pct != self.sent
-                self.sent = pct
+                changed = (pct, pcts) != self.sent
+                self.sent = (pct, pcts)
                 if changed or want is not None:
-                    self.results.put({"pct": pct, "ok": True, "detect_ts": detect_ts, "t0": t0, "t1": t1})
+                    self.results.put(r)
             elif want is not None:
-                self.results.put({"pct": pct, "ok": False, "detect_ts": detect_ts, "t0": t0, "t1": t1})
+                self.results.put(r)
                 time.sleep(1)
 
 
 DEFAULTS = {
     "gpu_fans_host": "",            # ESP32 for the GPU fans; empty = no GPU fans (no tiers)
+    "gpu_fans_cards": "",           # "0000:88:00.0=1, 0000:b1:00.0=2": each card's own fan channel
     "gpu_fans_min_pct": 25,         # never below this while fan-bridge runs them
     "gpu_fans_failsafe_pct": 100,   # the ESP32 runs this when it stops hearing from us
     "gpu_fans_ttl_sec": 15,
@@ -117,6 +147,7 @@ DEFAULTS = {
 
 SCHEMA = {
     "gpu_fans_host": (str, None, 120),
+    "gpu_fans_cards": (str, None, 200),
     "gpu_fans_min_pct": (int, 0, 100),
     "gpu_fans_failsafe_pct": (int, 30, 100),
     "gpu_fans_ttl_sec": (float, 5, 120),

@@ -4,6 +4,19 @@ Drives three 4-pin PWM 140 mm fans that cool a JBOD's drive bays. fan-bridge
 sends it a speed every few seconds; the ESP32 reads the fans' tach and an
 optional exhaust probe, and falls back to safe speeds on its own.
 
+## GPU fans (one fan per MI50, firmware 1.3.0)
+
+The same board and firmware can drive a fan per GPU for fan-bridge's fan
+tiers: wire each GPU's ducted fan to its own PWM/tach pair (fan 1 = GPIO25 +
+GPIO32, fan 2 = GPIO26 + GPIO33, fan 3 = GPIO27 + GPIO35), give it its own name
+on the setup page (e.g. `gpu-fans`), and set `gpu_fans_host` and
+`gpu_fans_cards` (`0000:88:00.0=1, 0000:b1:00.0=2`) on the dashboard.
+fan-bridge then sends `POST /set?pct=<highest>&pcts=<fan1>,<fan2>,<fan3>&ttl=15&fs=100`:
+each fan follows its own card's curve. The failure rules below still apply to
+every fan: no command for `ttl` s puts them all at the failsafe speed (100 %
+for GPU fans), and a stalled fan puts the others at 100 %. Firmware 1.2.0
+ignores `pcts` and runs every fan at `pct`.
+
 ## What happens when something breaks
 
 These fans are the drives' only cooling, so every failure turns them **up**:
@@ -52,9 +65,9 @@ Everything fits on a 7 × 9 cm perfboard, which screws onto the shelf in
 
 ## Flashing
 
-**Prebuilt (no toolchain):** flash `firmware/jbod-fans-1.2.0-esp32.bin` at address
+**Prebuilt (no toolchain):** flash `firmware/jbod-fans-1.3.0-esp32.bin` at address
 **0x0**, from https://espressif.github.io/esptool-js/ in Chrome/Edge or with
-`esptool --chip esp32 write-flash 0x0 firmware/jbod-fans-1.2.0-esp32.bin`.
+`esptool --chip esp32 write-flash 0x0 firmware/jbod-fans-1.3.0-esp32.bin`.
 The full steps are in the [build guide](../docs/jbod/GUIDE.md#5-flash-the-esp32).
 
 **First boot:** join the Wi-Fi network `jbod-fans-setup` (password `jbodfans`)

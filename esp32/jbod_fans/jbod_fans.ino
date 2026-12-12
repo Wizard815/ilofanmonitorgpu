@@ -4,6 +4,8 @@
 // and sends it here every few seconds:
 //
 //   POST /set?pct=45&ttl=30&fs=80&t=39      header X-Token: <API_TOKEN>
+//   POST /set?pcts=40,70,55&ttl=15&fs=100   one speed per fan (1.3.0+): a fan per GPU,
+//                                           each on its own card's curve; "-" = use pct
 //   GET  /status                            JSON (rpm, mode, probe, ...)
 //   POST /selftest                          header X-Token: ~36 s wiring check, results in /status
 //   GET  /setup, POST /setup                Wi-Fi / token / name (open on the setup AP, token on the LAN)
@@ -63,7 +65,7 @@ static const uint32_t SETUP_AP_AFTER_MS = 120000;   // can't join Wi-Fi for 2 mi
 #include <DallasTemperature.h>
 #endif
 
-#define FW_VERSION "1.2.0"
+#define FW_VERSION "1.3.0"
 
 // ---- pins ---------------------------------------------------------------
 static const int FAN_COUNT = 3;
@@ -102,10 +104,12 @@ static bool stalled[FAN_COUNT];
 static uint32_t lowSinceMs[FAN_COUNT];
 
 static int cmdPct = -1;                    // last value from the server (-1 = none yet)
+static int cmdFan[3] = {-1, -1, -1};       // per-fan values from pcts= (-1 = use cmdPct)
 static uint32_t cmdAtMs = 0, ttlMs = DEFAULT_TTL_S * 1000;
 static float serverTempC = NAN;
 static int failsafePct = DEFAULT_FAILSAFE_PCT;
-static int appliedPct = 100;
+static int appliedPct = 100;               // the highest fan's speed
+static int appliedFan[3] = {100, 100, 100};
 static const char *mode = "boot";
 static float probeC = NAN;
 static uint32_t cmdCount = 0, authFails = 0;
@@ -205,6 +209,9 @@ static String statusJson() {
   String s = "{";
   s += "\"fw\":\"" FW_VERSION "\",\"mode\":\"" + String(mode) + "\"";
   s += ",\"pct\":" + String(appliedPct);
+  s += ",\"pcts\":[";
+  for (int i = 0; i < FAN_COUNT; i++) s += (i ? "," : "") + String(appliedFan[i]);
+  s += "]";
   s += ",\"cmd_pct\":" + String(cmdPct);
   s += ",\"cmd_age_s\":" + (cmdPct < 0 ? String("null") : String((now - cmdAtMs) / 1000.0f, 1));
   s += ",\"ttl_s\":" + String(ttlMs / 1000);
@@ -238,8 +245,25 @@ static String statusJson() {
 // ---- HTTP -------------------------------------------------------------------
 static void handleSet() {
   if (!authorized()) { authFails++; http.send(401, "application/json", "{\"error\":\"bad token\"}"); return; }
-  if (!http.hasArg("pct")) { http.send(400, "application/json", "{\"error\":\"pct required\"}"); return; }
-  cmdPct = constrain(http.arg("pct").toInt(), 0, 100);
+  if (!http.hasArg("pct") && !http.hasArg("pcts")) {
+    http.send(400, "application/json", "{\"error\":\"pct or pcts required\"}"); return;
+  }
+  int top = -1;
+  for (int i = 0; i < FAN_COUNT; i++) cmdFan[i] = -1;
+  if (http.hasArg("pcts")) {              // "40,70,-": one per fan, "-" or missing = pct
+    String v = http.arg("pcts");
+    int from = 0;
+    for (int i = 0; i < FAN_COUNT && from <= (int)v.length(); i++) {
+      int comma = v.indexOf(',', from);
+      String part = v.substring(from, comma < 0 ? v.length() : comma);
+      part.trim();
+      if (part.length() && part != "-") { cmdFan[i] = constrain(part.toInt(), 0, 100); top = max(top, cmdFan[i]); }
+      if (comma < 0) break;
+      from = comma + 1;
+    }
+  }
+  cmdPct = http.hasArg("pct") ? constrain(http.arg("pct").toInt(), 0, 100) : top;
+  if (cmdPct < 0) { http.send(400, "application/json", "{\"error\":\"no speed given\"}"); return; }
   if (http.hasArg("ttl")) ttlMs = (uint32_t)constrain(http.arg("ttl").toInt(), 5, 600) * 1000;
   if (http.hasArg("t")) serverTempC = http.arg("t").toFloat();
   if (http.hasArg("fs")) {
@@ -406,7 +430,7 @@ static void updateRpm() {
     interrupts();
     rpm[i] = (int)(p * 60000UL / PULSES_PER_REV / dt);
     // Stall: asked to spin, isn't. Ignore the first seconds after boot.
-    if (stStep < 0 && appliedPct >= STALL_MIN_PCT && rpm[i] < STALL_RPM && now > 10000) {
+    if (stStep < 0 && appliedFan[i] >= STALL_MIN_PCT && rpm[i] < STALL_RPM && now > 10000) {
       if (!lowSinceMs[i]) lowSinceMs[i] = now;
       stalled[i] = now - lowSinceMs[i] >= STALL_AFTER_MS;
     } else {
@@ -424,7 +448,10 @@ static void runSelftest(uint32_t now) {
     if (stStep < 3) stRpm[stStep][i] = rpm[i];
     else if (stStep - 3 == i) stOwn[i] = rpm[i];
   }
-  if (++stStep >= ST_STEPS) { stStep = -1; stDone = true; appliedPct = -1; }  // -1 forces a rewrite below
+  if (++stStep >= ST_STEPS) {             // -1 forces a rewrite below
+    stStep = -1; stDone = true; appliedPct = -1;
+    for (int i = 0; i < FAN_COUNT; i++) appliedFan[i] = -1;
+  }
   stStepAt = now;
 }
 
@@ -451,12 +478,19 @@ static void control() {
   }
   bool anyStall = false;
   for (int i = 0; i < FAN_COUNT; i++) anyStall |= stalled[i];
-  if (anyStall) { pct = 100; mode = "stall: others at 100%"; }
-  pct = constrain(pct, MIN_PCT, 100);
-  if (pct != appliedPct) {
-    appliedPct = pct;
-    for (int i = 0; i < FAN_COUNT; i++) pwmWrite(i, pct);
+  if (anyStall) mode = "stall: others at 100%";
+  int top = 0;
+  for (int i = 0; i < FAN_COUNT; i++) {
+    // Per-fan speed from pcts= while the server is fresh; the probe floor,
+    // failsafe and stall rules apply to every fan the same way.
+    int p = pct;
+    if (fresh && cmdFan[i] >= 0) p = max(cmdFan[i], local);
+    if (anyStall) p = 100;
+    p = constrain(p, MIN_PCT, 100);
+    if (p != appliedFan[i]) { appliedFan[i] = p; pwmWrite(i, p); }
+    top = max(top, p);
   }
+  appliedPct = top;
   // LED: solid = server in charge, slow blink = failsafe/probe, fast blink = stall
   bool on = anyStall ? (now / 150) % 2 : (fresh ? true : (now / 700) % 2);
   digitalWrite(LED_PIN, on);

@@ -73,8 +73,10 @@ def test_metrics_endpoint_is_open_even_with_a_token(monkeypatch):
 
 def test_metrics_tiers_and_heat():
     text = metrics.render({**STATE, "tiers": True, "gpu_fan_pct": 100, "assist_pct": 65,
+                           "gpu_fan_cards": [{"pci": "0000:88:00.0", "ch": 1, "pct": 85}],
                            "heat": {"0000:88:00.0": {"level": 2, "name": "no overclock"}}}, {"enabled": False})
     assert "fanbridge_tiers 1" in text and "fanbridge_gpu_fan_percent 100" in text
     assert "fanbridge_assist_fan_percent 65" in text and "fanbridge_assist_engaged 1" in text
     assert 'fanbridge_heat_ease_level{pci="0000:88:00.0"} 2' in text
+    assert 'fanbridge_gpu_card_fan_percent{pci="0000:88:00.0",ch="1"} 85' in text
     assert "fanbridge_assist" not in metrics.render(STATE, {"enabled": False})

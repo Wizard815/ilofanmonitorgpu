@@ -364,10 +364,19 @@ assist (`assist.py`, the same file on ATX-AMD). Two modes:
 - `assist_mode: curve`: iLO follows its own curve, `system_thresholds`, next to
   the GPU fans' curve, all the time.
 
+A fan per card: `gpu_fans_cards` maps each MI50 (PCI address) to its ESP32
+fan channel, e.g. `0000:88:00.0=1, 0000:b1:00.0=2`. Each mapped fan then runs
+its own card's curve (same curve, look-ahead limit, hold and step-down), so a
+busy card's fan comes up while the idle card's stays quiet. Unmapped channels,
+and a card whose sensors can't be read, get the hottest card's speed. The
+assist still looks at the hottest card and its own fan. Per-fan speeds need
+ESP32 firmware 1.3.0 (`POST /set?pcts=40,70,25`); 1.2.0 ignores them and runs
+every fan at the highest of them.
+
 What goes wrong: if the ESP32 can't be reached for 3 sends in a row, the tiers
 drop and iLO follows the curve again, as if assist were off. The ESP32 runs
 `gpu_fans_failsafe_pct` (100) by itself once it hasn't heard from fan-bridge
-for `gpu_fans_ttl_sec`. All GPU fans get the hottest card's speed. With tiers
+for `gpu_fans_ttl_sec`. With tiers
 on, heat ease counts the fans as maxed once the GPU fans and the iLO assist are
 both at 100 %.
 

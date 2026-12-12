@@ -94,6 +94,9 @@ def render(st: dict, jb: dict) -> str:
     if st.get("tiers"):
         o.add("fanbridge_assist_fan_percent", "iLO fan minimum from the assist (0 = iLO alone).", g_, st.get("assist_pct"))
         o.add("fanbridge_assist_engaged", "1 while iLO's fans are assisting.", g_, bool(st.get("assist_pct")))
+    for c in st.get("gpu_fan_cards") or []:
+        o.add("fanbridge_gpu_card_fan_percent", "Each card's own GPU fan (ESP32 channel).", g_, c.get("pct"),
+              {"pci": c.get("pci") or "", "ch": str(c.get("ch"))})
     for pci, h in (st.get("heat") or {}).items():
         o.add("fanbridge_heat_ease_level", "Heat ease level (0 normal, 1 unpinned, 2 no top HBM state).", g_,
               h.get("level"), {"pci": pci})
