@@ -40,7 +40,7 @@ services:
       - ATX_HWMON_ROOTS=/fanchip
       - ATX_FANS=4,6                      # System Fan #2 and #4 (case fans): raised above the BIOS curve only
       # GPU blower (1080 fan on the MI50, header SYS_FAN1 = channel 3, found by a fan-off test 2026-12-08).
-      # Since 2026-12-11 it is on an extension cable and fan3_input reads 0 RPM (tach likely not passed).
+      # 2026-12-12: rewired with a full 4-pin extension; tach works (30% ~1150 RPM, 100% ~4940 RPM).
       # taken from the BIOS for good, idles at ATX_OWNED_MIN_PCT, follows the curve, 100% if fan-monitor exits.
       - ATX_OWNED_FANS=3
       - ATX_OWNED_MIN_PCT=30
