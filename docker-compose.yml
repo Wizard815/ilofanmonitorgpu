@@ -38,7 +38,7 @@ services:
       # Find channels with: for f in /sys/class/hwmon/hwmon*/fan*_label; do echo "$f: $(cat $f)"; done
       - ATX_HWMON=nct6687
       - ATX_HWMON_ROOTS=/fanchip
-      - ATX_FANS=4,6                      # System Fan #2 and #4 (case fans): raised above the BIOS curve only
+      - ATX_FANS=4,5,6,7                  # System Fan #2-#5 (case fans, 2026-12-12 rewire): raised above the BIOS curve only / assist
       # GPU blower (1080 fan on the MI50, header SYS_FAN1 = channel 3, found by a fan-off test 2026-12-08).
       # 2026-12-12: rewired with a full 4-pin extension; tach works (30% ~1150 RPM, 100% ~4940 RPM).
       # taken from the BIOS for good, idles at ATX_OWNED_MIN_PCT, follows the curve, 100% if fan-monitor exits.
